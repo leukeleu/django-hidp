@@ -13,7 +13,7 @@ from django.utils.module_loading import import_string
 
 from ..accounts import auth as hidp_auth
 from ..config import oidc_clients
-from . import tokens
+from . import signals, tokens
 from .auth.backends import OIDCModelBackend
 from .models import OpenIdConnection
 
@@ -38,13 +38,16 @@ class CallbackStep(StrEnum):
     ACCOUNT_EXISTS = "account_exists"
 
 
-def store_token_data(request, token_generator, *, provider_key, claims, user_info):
+def store_token_data(
+    request, token_generator, *, provider_key, claims, user_info, tokens=None
+):
     """Keep what the provider sent in the session, under a new token."""
     token = token_generator.make_token()
     request.session[token] = {
         "provider_key": provider_key,
         "claims": claims,
         "user_info": user_info,
+        "tokens": tokens,
     }
     return token
 
@@ -64,7 +67,7 @@ def get_token_data(request, token, *, token_generator):
     return data
 
 
-def resolve_callback(request, *, provider_key, claims, user_info):
+def resolve_callback(request, *, provider_key, claims, user_info, tokens=None):
     """
     Decide the next step after logging in with a provider, and keep its data.
 
@@ -75,7 +78,12 @@ def resolve_callback(request, *, provider_key, claims, user_info):
         issuer_claim=claims["iss"],
         subject_claim=claims["sub"],
     )
-    data = {"provider_key": provider_key, "claims": claims, "user_info": user_info}
+    data = {
+        "provider_key": provider_key,
+        "claims": claims,
+        "user_info": user_info,
+        "tokens": tokens,
+    }
     if connection:
         # A known account of the provider: log in.
         connection.last_usage = timezone.now()
@@ -116,14 +124,7 @@ def backends_accept_claims():
     return _backends_accept_claims(tuple(settings.AUTHENTICATION_BACKENDS))
 
 
-def authenticate(request, token_data):
-    """
-    Authenticate the user of the OpenID connection in `token_data`.
-
-    The backends get the claims of the ID token and the user info as `claims`. A
-    backend without that argument would be skipped by Django, so they are left out
-    when any OIDC backend does not accept them.
-    """
+def _authenticate(request, token_data):
     claims = token_data["claims"]
     credentials = {
         "provider_key": token_data["provider_key"],
@@ -133,6 +134,35 @@ def authenticate(request, token_data):
     if backends_accept_claims():
         credentials["claims"] = token_data.get("user_info", {}) | claims
     return hidp_auth.authenticate(request, **credentials)
+
+
+def _send_authenticated(request, user, token_data):
+    client = oidc_clients.get_oidc_client(token_data["provider_key"])
+    signals.oidc_authenticated.send(
+        sender=type(client),
+        request=request,
+        user=user,
+        provider_key=token_data["provider_key"],
+        claims=token_data["claims"],
+        user_info=token_data["user_info"],
+        tokens=token_data.get("tokens") or {},
+    )
+
+
+def authenticate(request, token_data):
+    """
+    Authenticate the user of the OpenID connection in `token_data`.
+
+    The backends get the claims of the ID token and the user info as `claims`. A
+    backend without that argument would be skipped by Django, so they are left out
+    when any OIDC backend does not accept them.
+
+    When a user is authenticated, `oidc_authenticated` is sent.
+    """
+    user = _authenticate(request, token_data)
+    if user is not None:
+        _send_authenticated(request, user, token_data)
+    return user
 
 
 def discard_token_data(request, token):
@@ -145,8 +175,9 @@ def register(request, form, *, token_data):
     Create the account of a first login with a provider, and return its user.
 
     When the provider verified the email address, the account counts as verified
-    and the user is returned authenticated, ready to log in. When a backend refuses
-    that user, the account is not created and `RegistrationRefusedError` is raised.
+    and the user is returned authenticated, ready to log in, and `oidc_authenticated`
+    is sent once the account is saved. When a backend refuses that user, the account
+    is not created and `RegistrationRefusedError` is raised.
     """
     client = oidc_clients.get_oidc_client(token_data["provider_key"])
     with transaction.atomic():
@@ -157,10 +188,11 @@ def register(request, form, *, token_data):
             return user
         user.email_verified = timezone.now()
         user.save(update_fields=["email_verified"])
-        authenticated_user = authenticate(request, token_data)
+        authenticated_user = _authenticate(request, token_data)
         if authenticated_user is None:
             # Rolls back the account.
             raise RegistrationRefusedError
+    _send_authenticated(request, authenticated_user, token_data)
     return authenticated_user
 
 

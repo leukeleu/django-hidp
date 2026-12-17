@@ -180,6 +180,40 @@ Django skips a backend that does not accept an argument. So that a subclass writ
 before this argument keeps working, no OIDC backend gets `claims` until they all
 accept it, and system check `hidp.W002` warns about the ones that do not.
 
+(oidc-authenticated-signal)=
+## The tokens of the provider
+
+A backend only gets the claims. To call an API of the provider for the user, for
+instance to take over their profile photo from Microsoft Graph, connect a receiver
+to the `hidp.federated.signals.oidc_authenticated` signal. It is sent when an
+account of a provider authenticates a user: on each login, and on the first login
+once its account is saved. Its arguments:
+
+- `sender`: the class of the OIDC client
+- `request`: the request of the login
+- `user`: the authenticated user
+- `provider_key`: the key of the provider
+- `claims`: the claims of the ID token
+- `user_info`: the user info of the provider
+- `tokens`: the token response of the provider, with its `access_token`
+
+```python
+from django.dispatch import receiver
+
+from hidp.federated.signals import oidc_authenticated
+
+
+@receiver(oidc_authenticated)
+def sync_photo(sender, user, provider_key, tokens, **kwargs):
+    if provider_key == "microsoft":
+        take_over_photo(user, tokens["access_token"])
+```
+
+The signal is also sent for a user whose email address is not verified yet, and who
+is not logged in until they verify it. hidp keeps the tokens in the session only
+between the callback of the provider and the login or registration step, like the
+claims, and forgets them after that step.
+
 `hidp.federated.flows.is_oidc_session(request)` tells whether the user of a session
 logged in with a provider, for example for an OTP policy that leaves two-factor
 authentication to the provider.

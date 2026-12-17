@@ -197,10 +197,15 @@ class OIDCAuthenticationCallbackView(OIDCMixin, generic.View):
         claims,
         user_info,
         redirect_url=None,
+        tokens=None,
     ):
         """Decide which flow the user should be redirected to next."""
         step, token = flows.resolve_callback(
-            request, provider_key=provider_key, claims=claims, user_info=user_info
+            request,
+            provider_key=provider_key,
+            claims=claims,
+            user_info=user_info,
+            tokens=tokens,
         )
         if step == flows.CallbackStep.ACCOUNT_EXISTS:
             # Display a message instructing the user to log in to link the accounts.
@@ -247,7 +252,7 @@ class OIDCAuthenticationCallbackView(OIDCMixin, generic.View):
 
     def get(self, request, provider_key):
         try:
-            _tokens, claims, user_info, next_url = (
+            tokens, claims, user_info, next_url = (
                 authorization_code_flow.handle_authentication_callback(
                     request,
                     client=oidc_clients.get_oidc_client_or_404(provider_key),
@@ -278,6 +283,7 @@ class OIDCAuthenticationCallbackView(OIDCMixin, generic.View):
                 claims=claims,
                 user_info=user_info,
                 redirect_url=next_url,
+                tokens=tokens,
             )
         )
 
@@ -289,13 +295,16 @@ class TokenDataMixin:
     invalid_token_redirect_url = reverse_lazy("hidp_accounts:login")
 
     @classmethod
-    def add_data_to_session(cls, request, *, provider_key, claims, user_info):
+    def add_data_to_session(
+        cls, request, *, provider_key, claims, user_info, tokens=None
+    ):
         return flows.store_token_data(
             request,
             cls.token_generator,
             provider_key=provider_key,
             claims=claims,
             user_info=user_info,
+            tokens=tokens,
         )
 
     def dispatch(self, request, *args, **kwargs):

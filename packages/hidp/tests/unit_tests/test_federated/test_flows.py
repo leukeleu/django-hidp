@@ -4,7 +4,7 @@ from django.http import HttpRequest
 from django.test import TestCase, override_settings
 
 from hidp.config import checks, configure_oidc_clients
-from hidp.federated import flows
+from hidp.federated import flows, signals
 from hidp.federated.auth.backends import OIDCModelBackend
 from hidp.federated.models import OpenIdConnection
 from hidp.test.factories import user_factories
@@ -15,7 +15,18 @@ TOKEN_DATA = {
     "provider_key": "example",
     "claims": {"iss": "https://example.com", "sub": "example-subject", "groups": []},
     "user_info": {"groups": ["staff"], "locale": "nl"},
+    "tokens": {"access_token": "access-token", "token_type": "Bearer"},
 }
+
+
+class SignalReceiver:
+    def __init__(self, test_case):
+        self.calls = []
+        signals.oidc_authenticated.connect(self)
+        test_case.addCleanup(signals.oidc_authenticated.disconnect, self)
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
 
 
 class ClaimsBackend(OIDCModelBackend):
@@ -91,6 +102,37 @@ class TestAuthenticate(TestCase):
         self.assertFalse(issubclass(ModelBackend, OIDCModelBackend))
         self.assertEqual(flows.authenticate(None, TOKEN_DATA), self.user)
 
+    def test_sends_the_tokens_of_the_provider(self):
+        receiver = SignalReceiver(self)
+
+        flows.authenticate(None, TOKEN_DATA)
+
+        self.assertEqual(len(receiver.calls), 1)
+        call = receiver.calls[0]
+        self.assertIs(call["sender"], ExampleOIDCClient)
+        self.assertEqual(call["user"], self.user)
+        self.assertEqual(call["provider_key"], "example")
+        self.assertEqual(call["claims"], TOKEN_DATA["claims"])
+        self.assertEqual(call["user_info"], TOKEN_DATA["user_info"])
+        self.assertEqual(call["tokens"], TOKEN_DATA["tokens"])
+
+    def test_sends_no_tokens_for_data_kept_without_them(self):
+        receiver = SignalReceiver(self)
+        token_data = {
+            key: value for key, value in TOKEN_DATA.items() if key != "tokens"
+        }
+
+        flows.authenticate(None, token_data)
+
+        self.assertEqual(receiver.calls[0]["tokens"], {})
+
+    def test_sends_nothing_when_not_authenticated(self):
+        receiver = SignalReceiver(self)
+        claims = TOKEN_DATA["claims"] | {"sub": "unknown-subject"}
+
+        self.assertIsNone(flows.authenticate(None, TOKEN_DATA | {"claims": claims}))
+        self.assertEqual(receiver.calls, [])
+
 
 class TestTokenData(TestCase):
     def setUp(self):
@@ -105,6 +147,7 @@ class TestTokenData(TestCase):
             provider_key="example",
             claims=TOKEN_DATA["claims"],
             user_info=TOKEN_DATA["user_info"],
+            tokens=TOKEN_DATA["tokens"],
         )
 
     def test_round_trip(self):

@@ -15,7 +15,7 @@ from django.urls import reverse
 from hidp.api.auth_state import EMAIL_VERIFICATION_REQUEST_TOKEN_SESSION_KEY
 from hidp.api.oidc_views import OIDCRegistrationView
 from hidp.config import configure_oidc_clients
-from hidp.federated import flows
+from hidp.federated import flows, signals
 from hidp.federated.constants import OIDC_STATES_SESSION_KEY
 from hidp.federated.models import OpenIdConnection
 from hidp.test.factories.user_factories import UserFactory, VerifiedUserFactory
@@ -31,6 +31,8 @@ CLAIMS = {
     "given_name": "Jesse",
     "family_name": "Pinkman",
 }
+
+TOKENS = {"access_token": "access-token", "token_type": "Bearer"}
 
 
 class TrustingOIDCClient(ExampleOIDCClient):
@@ -62,6 +64,7 @@ class OIDCTestCase(APITestCase):
             provider_key="example",
             claims=CLAIMS | claims,
             user_info={},
+            tokens=TOKENS,
         )
         session.save()
         return token
@@ -256,9 +259,28 @@ class TestRegistrationWithVerifiedEmail(OIDCTestCase):
         self.assertEqual(response.json()["user"]["email"], "jesse@example.com")
         self.assertEqual(len(mail.outbox), 0)
 
+    def test_register_sends_the_tokens_of_the_provider(self):
+        calls = []
+
+        def receiver(user, tokens, **kwargs):
+            calls.append((UserModel.objects.filter(pk=user.pk).exists(), tokens))
+
+        signals.oidc_authenticated.connect(receiver)
+        self.addCleanup(signals.oidc_authenticated.disconnect, receiver)
+
+        self._register()
+
+        self.assertEqual(calls, [(True, TOKENS)])
+
     @override_settings(AUTHENTICATION_BACKENDS=[f"{__name__}.RefusingBackend"])
     def test_refused_user_is_not_registered(self):
+        receiver = mock.Mock()
+        signals.oidc_authenticated.connect(receiver)
+        self.addCleanup(signals.oidc_authenticated.disconnect, receiver)
+
         response = self._register()
+
+        receiver.assert_not_called()
 
         self.assertEqual(response.status_code, HTTPStatus.FORBIDDEN)
         self.assertEqual(response.json()["code"], "invalid_credentials")
