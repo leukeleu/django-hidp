@@ -12,7 +12,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from hidp.config import configure_oidc_clients
-from hidp.federated import models, views
+from hidp.federated import models, signals, views
 from hidp.federated.constants import OIDC_STATES_SESSION_KEY
 from hidp.federated.oidc.exceptions import InvalidOIDCStateError, OAuth2Error, OIDCError
 from hidp.test.factories import user_factories
@@ -294,6 +294,7 @@ class TestOIDCAuthenticationCallbackView(TestCase):
         self.assertIn("token", query)
         token = query["token"][0]
         self.assertIn(token, self.client.session)
+        self.assertEqual(self.client.session[token]["tokens"], _VALID_AUTH_CALLBACK[0])
 
         # Refresh from DB and assert last_usage was updated
         connection.refresh_from_db()
@@ -539,6 +540,30 @@ class TestOIDCLoginView(OIDCTokenDataTestMixin, TestCase):
         token = self._add_oidc_data_to_session()
         response = self.client.get(self.url, {"token": token})
         self.assertEqual(response.wsgi_request.user, self.user)
+
+    def test_login_sends_the_tokens_of_the_provider(self):
+        receiver = mock.Mock()
+        signals.oidc_authenticated.connect(receiver)
+        self.addCleanup(signals.oidc_authenticated.disconnect, receiver)
+        session = self.client.session
+        request = HttpRequest()
+        request.session = session
+        token = self.view_class.add_data_to_session(
+            request,
+            provider_key="example",
+            claims={"iss": "example", "sub": "test-subject"},
+            user_info={},
+            tokens={"access_token": "access_token"},
+        )
+        session.save()
+
+        self.client.get(self.url, {"token": token})
+
+        receiver.assert_called_once()
+        self.assertEqual(receiver.call_args.kwargs["user"], self.user)
+        self.assertEqual(
+            receiver.call_args.kwargs["tokens"], {"access_token": "access_token"}
+        )
 
     def test_token_is_used_once(self):
         token = self._add_oidc_data_to_session()
